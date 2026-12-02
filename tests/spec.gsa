@@ -1,0 +1,354 @@
+use std.result.{Result, Ok, Err}
+use std.str.{strContains, intToStr}
+use std.codec.{
+    Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj,
+    Encode, encode, Decoder, object, (:=), (|>),
+    succeed, req, opt, withDefault, str, int, bool, list, formatErr
+}
+use yaml.{
+    ScalarStyle, Plain, SingleQuoted, DoubleQuoted, Literal, Folded,
+    YamlNode, NodeScalar, NodeSeq, NodeMap,
+    ParseOptions, defaultParseOptions, EmitOptions, defaultEmitOptions,
+    nodeSpan, parse, parseError, parseNamed, parseWith, parseNamedWith,
+    parseAll, parseAllNamed, parseNode, parseNodes,
+    decodeString, decodeStringWith, decodeAll,
+    stringify, stringifyWith, stringifyAll, toYaml, toYamlWith
+}
+
+def expectOk(res: Result a e, label: String): a = match res {
+    Ok(v) -> v,
+    Err(_) -> {
+        printLn("FAIL (expected Ok): " + label);
+        assert(false);
+        panic(label)
+    },
+}
+
+def expectErr(res: Result a e, label: String): e = match res {
+    Err(e) -> e,
+    Ok(_) -> {
+        printLn("FAIL (expected Err): " + label);
+        assert(false);
+        panic(label)
+    },
+}
+
+def valEq(a: Value, b: Value): Bool = match (a, b) {
+    (VNull, VNull) -> true,
+    (VBool(x), VBool(y)) -> x == y,
+    (VInt(x), VInt(y)) -> x == y,
+    (VFloat(x), VFloat(y)) -> (x == y) || (x != x && y != y),
+    (VStr(x), VStr(y)) -> x == y,
+    (VArr(xs), VArr(ys)) -> listValEq(xs, ys),
+    (VObj(xs), VObj(ys)) -> objValEq(xs, ys),
+    _ -> false,
+}
+
+def listValEq(xs: List Value, ys: List Value): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(a, at), Cons(b, bt)) -> valEq(a, b) && listValEq(at, bt),
+    _ -> false,
+}
+
+def objValEq(xs: List (String, Value), ys: List (String, Value)): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons((k1, v1), t1), Cons((k2, v2), t2)) -> k1 == k2 && valEq(v1, v2) && objValEq(t1, t2),
+    _ -> false,
+}
+
+def assertValEq(got: Value, exp: Value, label: String): Void =
+    if (valEq(got, exp)) ()
+    else {
+        printLn("FAIL: " + label);
+        printLn("  got: " + stringify(got));
+        printLn("  exp: " + stringify(exp));
+        assert(false)
+    }
+
+def testCoreSchema(): Void = {
+    // Nulls
+    assertValEq(expectOk(parse(""), "empty"), VNull, "empty");
+    assertValEq(expectOk(parse("~"), "tilde"), VNull, "tilde");
+    assertValEq(expectOk(parse("null"), "null"), VNull, "null");
+    assertValEq(expectOk(parse("Null"), "Null"), VNull, "Null");
+    assertValEq(expectOk(parse("NULL"), "NULL"), VNull, "NULL");
+
+    // Booleans (YAML 1.2 Core Schema — NO yes/no/on/off!)
+    assertValEq(expectOk(parse("true"), "true"), VBool(true), "true");
+    assertValEq(expectOk(parse("True"), "True"), VBool(true), "True");
+    assertValEq(expectOk(parse("FALSE"), "FALSE"), VBool(false), "FALSE");
+    assertValEq(expectOk(parse("yes"), "yes is str"), VStr("yes"), "yes is str");
+    assertValEq(expectOk(parse("no"), "no is str"), VStr("no"), "no is str");
+    assertValEq(expectOk(parse("on"), "on is str"), VStr("on"), "on is str");
+    assertValEq(expectOk(parse("off"), "off is str"), VStr("off"), "off is str");
+    assertValEq(expectOk(parse("NO"), "Norway problem"), VStr("NO"), "Norway problem");
+
+    // Integers: decimal, hex 0x, octal 0o (NO YAML 1.1 legacy 010 octal!)
+    assertValEq(expectOk(parse("42"), "dec"), VInt(intToI64(42)), "dec");
+    assertValEq(expectOk(parse("-123"), "neg"), VInt(intToI64(-123)), "neg");
+    assertValEq(expectOk(parse("+99"), "pos"), VInt(intToI64(99)), "pos");
+    assertValEq(expectOk(parse("0x1A"), "hex"), VInt(intToI64(26)), "hex");
+    assertValEq(expectOk(parse("0o17"), "oct"), VInt(intToI64(15)), "oct");
+    assertValEq(expectOk(parse("010"), "leading zero is decimal 10"), VInt(intToI64(10)), "leading zero");
+
+    // Floats + special values
+    assertValEq(expectOk(parse("3.14"), "float"), VFloat(3.14), "float");
+    assertValEq(expectOk(parse("-1e3"), "exp"), VFloat(-1000.0), "exp");
+    match expectOk(parse(".inf"), "inf") {
+        VFloat(f) -> assert(f > 1000000000.0),
+        _ -> assert(false),
+    };
+    match expectOk(parse("-.inf"), "-inf") {
+        VFloat(f) -> assert(f < -1000000000.0),
+        _ -> assert(false),
+    };
+    match expectOk(parse(".nan"), "nan") {
+        VFloat(f) -> assert(f != f),
+        _ -> assert(false),
+    };
+
+    // Quoted scalars always stay strings
+    assertValEq(expectOk(parse("\"true\""), "quoted true"), VStr("true"), "quoted true");
+    assertValEq(expectOk(parse("'123'"), "single quoted int"), VStr("123"), "single quoted int");
+    assertValEq(expectOk(parse("\"null\""), "quoted null"), VStr("null"), "quoted null");
+
+    // Explicit core tags
+    assertValEq(expectOk(parse("!!str 123"), "!!str"), VStr("123"), "!!str");
+    assertValEq(expectOk(parse("!!int \"42\""), "!!int"), VInt(intToI64(42)), "!!int");
+    assertValEq(expectOk(parse("!!bool 'false'"), "!!bool"), VBool(false), "!!bool");
+    assertValEq(expectOk(parse("!!float 7"), "!!float"), VFloat(7.0), "!!float");
+    assertValEq(expectOk(parse("!!null ''"), "!!null"), VNull, "!!null")
+}
+
+def testCollectionsAndBlockScalars(): Void = {
+    let doc =
+        "title: Geisha YAML\n"
+        + "tags:\n"
+        + "- parser\n"
+        + "- codec\n"
+        + "nested:\n"
+        + "  - a: 1\n"
+        + "    b: [true, false]\n"
+        + "  - {x: 10, y: 20}\n"
+        + "literal: |\n"
+        + "  line1\n"
+        + "  line2\n"
+        + "strip: |-\n"
+        + "  hello\n"
+        + "folded: >\n"
+        + "  a\n"
+        + "  b\n"
+        + "\n"
+        + "  c\n";
+    let v = expectOk(parse(doc), "collections and block scalars");
+    let exp = VObj([
+        ("title", VStr("Geisha YAML")),
+        ("tags", VArr([VStr("parser"), VStr("codec")])),
+        ("nested", VArr([
+            VObj([("a", VInt(intToI64(1))), ("b", VArr([VBool(true), VBool(false)]))]),
+            VObj([("x", VInt(intToI64(10))), ("y", VInt(intToI64(20)))]),
+        ])),
+        ("literal", VStr("line1\nline2\n")),
+        ("strip", VStr("hello")),
+        ("folded", VStr("a b\nc\n")),
+    ]);
+    assertValEq(v, exp, "collections and block scalars")
+}
+
+def testEscapesAndUtf8(): Void = {
+    let doc = "dq: \"hello\\n\\t\\u4E2D\\u6587\\U0001F600\\x21\"\nsq: 'it''s fine'\n";
+    let v = expectOk(parse(doc), "escapes and utf8");
+    let exp = VObj([
+        ("dq", VStr("hello\n\t中文😀!")),
+        ("sq", VStr("it's fine")),
+    ]);
+    assertValEq(v, exp, "escapes and utf8")
+}
+
+def testAnchorsAliasesAndMergeKeys(): Void = {
+    let doc =
+        "base: &base\n"
+        + "  hp: 100\n"
+        + "  mp: 50\n"
+        + "extra: &extra\n"
+        + "  mp: 80\n"
+        + "  atk: 20\n"
+        + "hero:\n"
+        + "  <<: [*base, *extra]\n"
+        + "  hp: 200\n"
+        + "copy: *base\n";
+    let v = expectOk(parse(doc), "anchors aliases merge");
+    let exp = VObj([
+        ("base", VObj([("hp", VInt(intToI64(100))), ("mp", VInt(intToI64(50)))])),
+        ("extra", VObj([("mp", VInt(intToI64(80))), ("atk", VInt(intToI64(20)))])),
+        ("hero", VObj([("hp", VInt(intToI64(200))), ("mp", VInt(intToI64(50))), ("atk", VInt(intToI64(20)))])),
+        ("copy", VObj([("hp", VInt(intToI64(100))), ("mp", VInt(intToI64(50)))])),
+    ]);
+    assertValEq(v, exp, "anchors aliases merge")
+}
+
+def testMultiDocAndAst(): Void = {
+    let stream = "---\na: 1\n...\n---\nb: 2\n";
+    let docs = expectOk(parseAll(stream), "multi doc");
+    assert(listValEq(docs, [
+        VObj([("a", VInt(intToI64(1)))]),
+        VObj([("b", VInt(intToI64(2)))]),
+    ]));
+    // Single-doc parse rejects multi-doc
+    let _ = expectErr(parse(stream), "single parse rejects multi-doc");
+
+    // Lossless AST preserves style & span
+    let node = expectOk(parseNode("k: '42'\n"), "parseNode");
+    match node {
+        NodeMap { span: _, entries: Cons((_, NodeScalar { span: _, value, style, tag: _, anchor: _ }), Nil), tag: _, anchor: _ } -> {
+            assert(value == "42");
+            assert(style == SingleQuoted)
+        },
+        _ -> assert(false),
+    }
+}
+
+data ServerCfg {
+    ServerCfg {
+        host: String,
+        port: Int,
+        tls: Bool,
+        tags: List String,
+    },
+}
+
+def strListEq(xs: List String, ys: List String): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(a, at), Cons(b, bt)) -> a == b && strListEq(at, bt),
+    _ -> false,
+}
+
+def cfgEq(a: ServerCfg, b: ServerCfg): Bool =
+    a.host == b.host && a.port == b.port && a.tls == b.tls && strListEq(a.tags, b.tags)
+
+instance Encode ServerCfg {
+    def encode(c) = object([
+        "host" := c.host,
+        "port" := c.port,
+        "tls" := c.tls,
+        "tags" := c.tags,
+    ])
+}
+
+def serverCfgDecoder(): Decoder ServerCfg =
+    succeed((h) -> (p) -> (t) -> (ts) -> ServerCfg { host: h, port: p, tls: t, tags: ts })
+    |> req("host", str)
+    |> req("port", int)
+    |> withDefault("tls", bool, false)
+    |> withDefault("tags", list(str), Nil)
+
+def testCodecIntegrationAndRoundTrip(): Void = {
+    let raw = "host: 127.0.0.1\nport: 9160\ntags:\n  - prod\n  - edge\n";
+    match decodeString(serverCfgDecoder(), raw) {
+        Err(de) -> {
+            printLn("FAIL decodeString: " + formatErr(de));
+            assert(false)
+        },
+        Ok(cfg) -> {
+            assert(cfgEq(cfg, ServerCfg { host: "127.0.0.1", port: 9160, tls: false, tags: ["prod", "edge"] }));
+            let emitted = toYaml(cfg);
+            match decodeString(serverCfgDecoder(), emitted) {
+                Err(de) -> {
+                    printLn("FAIL roundtrip toYaml: " + formatErr(de));
+                    assert(false)
+                },
+                Ok(cfg2) -> assert(cfgEq(cfg2, cfg)),
+            }
+        },
+    };
+
+    // Tricky string round-trips
+    let tricky = VObj([
+        ("empty", VStr("")),
+        ("bool_like", VStr("true")),
+        ("null_like", VStr("null")),
+        ("tilde", VStr("~")),
+        ("num_like", VStr("123")),
+        ("hex_like", VStr("0x1F")),
+        ("inf_like", VStr(".inf")),
+        ("colon_sp", VStr("a: b")),
+        ("hash_sp", VStr("a # b")),
+        ("dash", VStr("- item")),
+        ("multiline", VStr("line 1\nline 2\n")),
+        ("multiline_no_nl", VStr("line 1\nline 2")),
+        ("quotes", VStr("say \"hi\" \\ 'ok'")),
+        ("empty_arr", VArr(Nil)),
+        ("empty_obj", VObj(Nil)),
+    ]);
+    let s = stringify(tricky);
+    let back = expectOk(parse(s), "tricky roundtrip");
+    assertValEq(back, tricky, "tricky roundtrip");
+
+    // Multi-doc round-trip
+    let multi = [VObj([("id", VInt(intToI64(1)))]), VObj([("id", VInt(intToI64(2)))])];
+    let ms = stringifyAll(multi);
+    let mback = expectOk(parseAll(ms), "stringifyAll roundtrip");
+    assert(listValEq(mback, multi))
+}
+
+def testSecurityAndDiagnostics(): Void = {
+    // Duplicate key rejected with named source & line number
+    let dupErr = expectErr(parseNamed("config.yaml", "a: 1\nb: 2\na: 3\n"), "duplicate key");
+    assert(dupErr.source == "config.yaml");
+    assert(dupErr.line == 3);
+
+    // Cyclic alias rejected
+    let cycErr = expectErr(parseError("a: &x\n  self: *x\n"), "cyclic alias");
+    assert(strContains(cycErr.hint, "cyclic"));
+
+    // Billion laughs alias bomb rejected by budget
+    let bomb =
+        "a: &a [1, 1, 1, 1, 1]\n"
+        + "b: &b [*a, *a, *a, *a, *a]\n"
+        + "c: &c [*b, *b, *b, *b, *b]\n"
+        + "d: &d [*c, *c, *c, *c, *c]\n"
+        + "e: &e [*d, *d, *d, *d, *d]\n";
+    let smallOpts = ParseOptions {
+        maxDepth: 64,
+        maxAliasNodes: 100,
+        resolveMergeKeys: true,
+        rejectDuplicateKeys: true,
+        stringifyScalarKeys: true,
+    };
+    let bombErr = expectErr(parseWith(smallOpts, bomb), "alias bomb");
+    assert(strContains(bombErr, "maxAliasNodes"));
+
+    // Max nesting depth rejected
+    let shallow = ParseOptions {
+        maxDepth: 3,
+        maxAliasNodes: 1000,
+        resolveMergeKeys: true,
+        rejectDuplicateKeys: true,
+        stringifyScalarKeys: true,
+    };
+    let _ = expectErr(parseWith(shallow, "[[[[1]]]]"), "max depth");
+
+    // Undefined alias rejected
+    let _ = expectErr(parse("a: *missing\n"), "undefined alias");
+
+    // Invalid explicit tag rejected
+    let _ = expectErr(parse("a: !!int not_a_number\n"), "invalid !!int");
+
+    // Invalid tab indentation before block indicator rejected
+    let _ = expectErr(parse("a:\n\t- 1\n"), "tab indent");
+
+    // Invalid comment without preceding whitespace rejected
+    let _ = expectErr(parse("a: \"hello\"#bad\n"), "bad comment");
+    ()
+}
+
+def main(): Void = {
+    testCoreSchema();
+    testCollectionsAndBlockScalars();
+    testEscapesAndUtf8();
+    testAnchorsAliasesAndMergeKeys();
+    testMultiDocAndAst();
+    testCodecIntegrationAndRoundTrip();
+    testSecurityAndDiagnostics();
+    printLn("ALL YAML TESTS PASSED")
+}

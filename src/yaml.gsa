@@ -1,0 +1,126 @@
+/// Pure-Geisha YAML 1.2 (Core Schema) parser, lossless `YamlNode` AST,
+/// and canonical serializer (`yaml`), built on `parsec` and `std.codec`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.listRev
+use std.codec.{Value, Decoder, DecodeErr, Encode, makeErr, run}
+use parsec.{Span, ParseError, spanFile, formatParseError}
+pub use yaml.scanner.{ScalarStyle, Plain, SingleQuoted, DoubleQuoted, Literal, Folded}
+pub use yaml.parser.{
+    YamlNode, NodeScalar, NodeSeq, NodeMap, NodeAlias,
+    ParseOptions, defaultParseOptions, nodeSpan,
+    parseNodesNamedWith, lowerNodeNamedWith, parseAllNamedWith, parseNamedWith
+}
+pub use yaml.emit.{
+    EmitOptions, defaultEmitOptions,
+    stringify, stringifyWith, stringifyAll, toYaml, toYamlWith
+}
+
+/// Parse a single YAML 1.2 document with an explicit `source` name, returning a structured `parsec.ParseError`.
+pub def parseNamed(source: String, raw: String): Result Value ParseError =
+    parseNamedWith(defaultParseOptions(), source, raw)
+
+/// Parse a single YAML 1.2 document, returning a structured `parsec.ParseError` on failure.
+pub def parseError(raw: String): Result Value ParseError =
+    parseNamed("<yaml>", raw)
+
+/// Parse a single YAML 1.2 document string into a `std.codec.Value`.
+pub def parse(raw: String): Result Value String =
+    match parseError(raw) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(formatParseError(e)),
+    }
+
+/// Parse a single YAML 1.2 document string with custom `ParseOptions`.
+pub def parseWith(opts: ParseOptions, raw: String): Result Value String =
+    match parseNamedWith(opts, "<yaml>", raw) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(formatParseError(e)),
+    }
+
+/// Parse all documents in a multi-document YAML 1.2 stream with an explicit `source` name.
+pub def parseAllNamed(source: String, raw: String): Result (List Value) ParseError =
+    parseAllNamedWith(defaultParseOptions(), source, raw)
+
+/// Parse all documents in a multi-document YAML 1.2 stream into `List std.codec.Value`.
+pub def parseAll(raw: String): Result (List Value) String =
+    match parseAllNamed("<yaml>", raw) {
+        Ok(vs) -> Ok(vs),
+        Err(e) -> Err(formatParseError(e)),
+    }
+
+/// Parse a single YAML 1.2 document into a lossless `YamlNode` AST (preserving `Span`, `Tag`, `ScalarStyle`).
+pub def parseNodeNamed(source: String, raw: String): Result YamlNode ParseError = {
+    let nodes = parseNodesNamedWith(defaultParseOptions(), source, raw)?;
+    match nodes {
+        Nil -> Ok(NodeScalar {
+            span: spanFile(0, 0, 0),
+            value: "",
+            style: Plain,
+            tag: None,
+            anchor: None,
+        }),
+        Cons(doc, Nil) -> Ok(doc),
+        Cons(_, Cons(_, _)) ->
+            match parseNamed(source, raw) {
+                Err(e) -> Err(e),
+                Ok(_) -> Ok(NodeScalar {
+                    span: spanFile(0, 0, 0),
+                    value: "",
+                    style: Plain,
+                    tag: None,
+                    anchor: None,
+                }),
+            },
+    }
+}
+
+/// Parse a single YAML 1.2 document into a lossless `YamlNode` AST.
+pub def parseNode(raw: String): Result YamlNode ParseError =
+    parseNodeNamed("<yaml>", raw)
+
+/// Parse all documents in a YAML 1.2 stream into lossless `YamlNode` ASTs.
+pub def parseNodes(raw: String): Result (List YamlNode) ParseError =
+    parseNodesNamedWith(defaultParseOptions(), "<yaml>", raw)
+
+/// Parse `raw` as YAML 1.2 and run typed `std.codec.Decoder` `dec` on the resulting value.
+pub def decodeString(dec: Decoder a, raw: String): Result a DecodeErr =
+    match parse(raw) {
+        Err(msg) -> Err(makeErr("$", msg)),
+        Ok(val) -> run(dec, val),
+    }
+
+/// Parse `raw` as YAML 1.2 with custom `ParseOptions` and run typed `std.codec.Decoder` `dec`.
+pub def decodeStringWith(opts: ParseOptions, dec: Decoder a, raw: String): Result a DecodeErr =
+    match parseWith(opts, raw) {
+        Err(msg) -> Err(makeErr("$", msg)),
+        Ok(val) -> run(dec, val),
+    }
+
+/// Parse all documents in `raw` as YAML 1.2 and run `dec` on each document.
+pub def decodeAll(dec: Decoder a, raw: String): Result (List a) DecodeErr =
+    match parseAll(raw) {
+        Err(msg) -> Err(makeErr("$", msg)),
+        Ok(vals) -> {
+            let out: Cell (List a) = cellNew(Nil);
+            let cur = cellNew(vals);
+            let err: Cell (Option DecodeErr) = cellNew(None);
+            while (match cellGet(cur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
+                match cellGet(cur) {
+                    Cons(v, rest) -> {
+                        match run(dec, v) {
+                            Ok(x) -> cellSet(out, Cons(x, cellGet(out))),
+                            Err(e) -> cellSet(err, Some(e)),
+                        };
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+            match cellGet(err) {
+                Some(e) -> Err(e),
+                None -> Ok(listRev(cellGet(out))),
+            }
+        },
+    }

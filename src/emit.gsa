@@ -1,0 +1,326 @@
+/// Canonical YAML 1.2 serializer (`yaml.emit`) for `std.codec.Value` and `std.codec.Encode`.
+
+use std.list.listRev
+use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufToString}
+use std.str.{i64ToStr, floatToStr}
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj, Encode, encode}
+
+/// Options controlling YAML 1.2 serialization.
+pub data EmitOptions {
+    EmitOptions {
+        indent: Int,
+        blockStrings: Bool,
+    },
+}
+
+/// Default `EmitOptions`: 2-space indentation with `|` block scalars for multiline strings.
+pub verified def defaultEmitOptions(): EmitOptions = EmitOptions {
+    indent: 2,
+    blockStrings: true,
+}
+
+// ---- Quoting & escaping predicates ----
+
+verified def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def hexDigitByte(n: Int): Int =
+    if (n < 10) 48 + n else 87 + n
+
+def looksLikeCoreSchemaScalar(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0) true
+    else if (
+        s == "~" || s == "null" || s == "Null" || s == "NULL"
+        || s == "true" || s == "True" || s == "TRUE"
+        || s == "false" || s == "False" || s == "FALSE"
+        || s == ".inf" || s == ".Inf" || s == ".INF"
+        || s == "+.inf" || s == "+.Inf" || s == "+.INF"
+        || s == "-.inf" || s == "-.Inf" || s == "-.INF"
+        || s == ".nan" || s == ".NaN" || s == ".NAN"
+        || s == "<<"
+    ) true
+    else {
+        let b0 = strByteAt(s, 0);
+        // Any string starting with a digit, '+', '-', or '.' followed by digit could look numeric
+        if (isDigitByte(b0)) true
+        else if ((b0 == 43 || b0 == 45) && n > 1 && (isDigitByte(strByteAt(s, 1)) || strByteAt(s, 1) == 46)) true
+        else if (b0 == 46 && n > 1 && isDigitByte(strByteAt(s, 1))) true
+        else false
+    }
+}
+
+def needsQuoting(s: String, isKey: Bool): Bool = {
+    let n = strLen(s);
+    if (n == 0 || looksLikeCoreSchemaScalar(s)) true
+    else {
+        let first = strByteAt(s, 0);
+        let last = strByteAt(s, n - 1);
+        if (first == 32 || first == 9 || last == 32 || last == 9) true
+        else if (
+            first == 45 || first == 63 || first == 58 || first == 44
+            || first == 91 || first == 93 || first == 123 || first == 125
+            || first == 35 || first == 38 || first == 42 || first == 33
+            || first == 124 || first == 62 || first == 39 || first == 34
+            || first == 37 || first == 64 || first == 96
+        ) true
+        else if (s == "---" || s == "...") true
+        else {
+            let i = cellNew(0);
+            let bad = cellNew(false);
+            while (cellGet(i) < n && !cellGet(bad)) {
+                let idx = cellGet(i);
+                let b = strByteAt(s, idx);
+                if (b < 32 || b == 127) {
+                    cellSet(bad, true)
+                } else if (b == 58) {
+                    // `:` at end or followed by space/tab
+                    if (idx + 1 == n || strByteAt(s, idx + 1) == 32 || strByteAt(s, idx + 1) == 9) {
+                        cellSet(bad, true)
+                    } else ()
+                } else if (b == 35 && idx > 0 && (strByteAt(s, idx - 1) == 32 || strByteAt(s, idx - 1) == 9)) {
+                    cellSet(bad, true)
+                } else if (isKey && (b == 44 || b == 91 || b == 93 || b == 123 || b == 125)) {
+                    cellSet(bad, true)
+                } else ();
+                cellSet(i, idx + 1)
+            };
+            cellGet(bad)
+        }
+    }
+}
+
+def canEmitBlockString(s: String): Bool = {
+    let n = strLen(s);
+    let i = cellNew(0);
+    let hasNewline = cellNew(false);
+    let ok = cellNew(true);
+    while (cellGet(i) < n && cellGet(ok)) {
+        let b = strByteAt(s, cellGet(i));
+        if (b == 10) {
+            cellSet(hasNewline, true)
+        } else if (b < 32 || b == 127) {
+            // Control chars (including \r, \t) -> use double-quoted for exact lossless round-trip
+            cellSet(ok, false)
+        } else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(ok) && cellGet(hasNewline) && n > 1 && strByteAt(s, 0) != 32
+}
+
+def emitDoubleQuoted(b: StringBuf, s: String): Void = {
+    bufPushByte(b, 34);
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let c = strByteAt(s, cellGet(i));
+        if (c == 34) { bufPushStr(b, "\\\"") }
+        else if (c == 92) { bufPushStr(b, "\\\\") }
+        else if (c == 10) { bufPushStr(b, "\\n") }
+        else if (c == 13) { bufPushStr(b, "\\r") }
+        else if (c == 9) { bufPushStr(b, "\\t") }
+        else if (c == 0) { bufPushStr(b, "\\0") }
+        else if (c < 32 || c == 127) {
+            bufPushStr(b, "\\x");
+            bufPushByte(b, hexDigitByte(c / 16));
+            bufPushByte(b, hexDigitByte(c % 16))
+        } else {
+            bufPushByte(b, c)
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufPushByte(b, 34)
+}
+
+def emitIndent(b: StringBuf, spaces: Int): Void = {
+    let i = cellNew(0);
+    while (cellGet(i) < spaces) {
+        bufPushByte(b, 32);
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+def emitBlockScalar(b: StringBuf, s: String, indentSpaces: Int): Void = {
+    let n = strLen(s);
+    // Determine chomp indicator
+    let endsWithNl = n > 0 && strByteAt(s, n - 1) == 10;
+    let endsWithTwoNl = n > 1 && endsWithNl && strByteAt(s, n - 2) == 10;
+    if (!endsWithNl) bufPushStr(b, "|-")
+    else if (endsWithTwoNl) bufPushStr(b, "|+")
+    else bufPushStr(b, "|");
+
+    let limit = if (endsWithNl && !endsWithTwoNl) n - 1 else n;
+    let i = cellNew(0);
+    let lineStart = cellNew(true);
+    while (cellGet(i) < limit) {
+        let c = strByteAt(s, cellGet(i));
+        if (cellGet(lineStart)) {
+            bufPushByte(b, 10);
+            if (c != 10) emitIndent(b, indentSpaces) else ();
+            cellSet(lineStart, false)
+        } else ();
+        if (c == 10) {
+            cellSet(lineStart, true)
+        } else {
+            bufPushByte(b, c)
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    if (endsWithTwoNl && cellGet(lineStart)) {
+        bufPushByte(b, 10)
+    } else ()
+}
+
+def emitFloat(b: StringBuf, f: Float): Void =
+    if (f != f) bufPushStr(b, ".nan")
+    else {
+        let s = floatToStr(f);
+        if (s == "inf" || s == "Infinity") bufPushStr(b, ".inf")
+        else if (s == "-inf" || s == "-Infinity") bufPushStr(b, "-.inf")
+        else bufPushStr(b, s)
+    }
+
+def isScalarOrEmpty(v: Value): Bool = match v {
+    VNull -> true,
+    VBool(_) -> true,
+    VInt(_) -> true,
+    VFloat(_) -> true,
+    VStr(_) -> true,
+    VArr(Nil) -> true,
+    VObj(Nil) -> true,
+    _ -> false,
+}
+
+def emitKey(b: StringBuf, k: String): Void =
+    if (needsQuoting(k, true)) emitDoubleQuoted(b, k)
+    else bufPushStr(b, k)
+
+def emitScalar(b: StringBuf, opts: EmitOptions, v: Value, blockIndent: Int): Void = match v {
+    VNull -> bufPushStr(b, "null"),
+    VBool(x) -> bufPushStr(b, if (x) "true" else "false"),
+    VInt(n) -> bufPushStr(b, i64ToStr(n)),
+    VFloat(f) -> emitFloat(b, f),
+    VStr(s) ->
+        if (opts.blockStrings && canEmitBlockString(s)) {
+            emitBlockScalar(b, s, blockIndent)
+        } else if (needsQuoting(s, false)) {
+            emitDoubleQuoted(b, s)
+        } else {
+            bufPushStr(b, s)
+        },
+    VArr(Nil) -> bufPushStr(b, "[]"),
+    VObj(Nil) -> bufPushStr(b, "{}"),
+    _ -> (),
+}
+
+def emitValue(b: StringBuf, opts: EmitOptions, v: Value, indent: Int, inlineFirst: Bool): Void = {
+    let step = if (opts.indent > 0) opts.indent else 2;
+    match v {
+        VArr(Nil) -> bufPushStr(b, "[]"),
+        VObj(Nil) -> bufPushStr(b, "{}"),
+        VArr(items) -> {
+            let cur = cellNew(items);
+            let first = cellNew(true);
+            while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
+                match cellGet(cur) {
+                    Cons(item, rest) -> {
+                        if (cellGet(first)) {
+                            cellSet(first, false);
+                            if (!inlineFirst) emitIndent(b, indent) else ()
+                        } else {
+                            bufPushByte(b, 10);
+                            emitIndent(b, indent)
+                        };
+                        match item {
+                            VObj(Cons(_, _)) -> {
+                                bufPushStr(b, "- ");
+                                emitValue(b, opts, item, indent + step, true)
+                            },
+                            VArr(Cons(_, _)) -> {
+                                bufPushStr(b, "-");
+                                bufPushByte(b, 10);
+                                emitValue(b, opts, item, indent + step, false)
+                            },
+                            _ -> {
+                                bufPushStr(b, "- ");
+                                emitScalar(b, opts, item, indent + step)
+                            },
+                        };
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        VObj(fields) -> {
+            let cur = cellNew(fields);
+            let first = cellNew(true);
+            while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
+                match cellGet(cur) {
+                    Cons((k, fv), rest) -> {
+                        if (cellGet(first)) {
+                            cellSet(first, false);
+                            if (!inlineFirst) emitIndent(b, indent) else ()
+                        } else {
+                            bufPushByte(b, 10);
+                            emitIndent(b, indent)
+                        };
+                        emitKey(b, k);
+                        if (isScalarOrEmpty(fv)) {
+                            bufPushStr(b, ": ");
+                            emitScalar(b, opts, fv, indent + step)
+                        } else {
+                            bufPushStr(b, ":");
+                            bufPushByte(b, 10);
+                            emitValue(b, opts, fv, indent + step, false)
+                        };
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        _ -> emitScalar(b, opts, v, indent + step),
+    }
+}
+
+/// Serialize a `std.codec.Value` into canonical YAML 1.2 text with custom `EmitOptions`.
+pub def stringifyWith(opts: EmitOptions, v: Value): String = {
+    let b = bufNew();
+    emitValue(b, opts, v, 0, true);
+    bufToString(b)
+}
+
+/// Serialize a `std.codec.Value` into canonical YAML 1.2 text (2-space indent).
+pub def stringify(v: Value): String =
+    stringifyWith(defaultEmitOptions(), v)
+
+/// Serialize a list of `std.codec.Value` documents as a multi-document YAML 1.2 stream.
+pub def stringifyAll(docs: List Value): String = {
+    let opts = defaultEmitOptions();
+    let b = bufNew();
+    let cur = cellNew(docs);
+    let first = cellNew(true);
+    while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
+        match cellGet(cur) {
+            Cons(doc, rest) -> {
+                if (cellGet(first)) {
+                    cellSet(first, false)
+                } else {
+                    bufPushStr(b, "\n---\n")
+                };
+                emitValue(b, opts, doc, 0, true);
+                cellSet(cur, rest)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+
+/// Encode `x` via `std.codec.Encode` and serialize to canonical YAML 1.2 text.
+pub def toYaml(x): forall a. (Encode a) => a -> String =
+    stringify(encode(x))
+
+/// Encode `x` via `std.codec.Encode` and serialize to YAML 1.2 text with custom `EmitOptions`.
+pub def toYamlWith(opts, x): forall a. (Encode a) => (EmitOptions, a) -> String =
+    stringifyWith(opts, encode(x))

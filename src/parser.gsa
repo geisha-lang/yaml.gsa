@@ -1,0 +1,1338 @@
+/// LL(1) YAML 1.2 parser over `parsec.TokCursor`, lossless `YamlNode` AST,
+/// and YAML 1.2 Core Schema lowering to `std.codec.Value` (`yaml.parser`).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listMap}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapContains, mapInsert}
+use std.str.{intToStr, i64ToStr, floatToStr, parseInt64, parseFloat}
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
+use parsec.{
+    Span, TokEntry, TokCursor, ParseFail, ParseError,
+    spanFile, unionSpan, newTokCursorLazy, peekTok, bumpTok,
+    failSpan, finishErrorFor
+}
+use yaml.scanner.{
+    ScalarStyle, Plain, SingleQuoted, DoubleQuoted, Literal, Folded,
+    YamlTok, TokStreamStart, TokStreamEnd, TokVersionDirective, TokTagDirective,
+    TokDocStart, TokDocEnd, TokBlockSeqStart, TokBlockMapStart, TokBlockEnd,
+    TokFlowSeqStart, TokFlowSeqEnd, TokFlowMapStart, TokFlowMapEnd,
+    TokBlockEntry, TokFlowEntry, TokKey, TokValue,
+    TokAlias, TokAnchor, TokTag, TokScalar,
+    ScanErr, scanYaml, describeYamlTok
+}
+
+/// Lossless YAML 1.2 AST node preserving source `Span`, `ScalarStyle`, `tag`, and `anchor`.
+pub data YamlNode {
+    NodeScalar {
+        span: Span,
+        value: String,
+        style: ScalarStyle,
+        tag: Option String,
+        anchor: Option String,
+    },
+    NodeSeq {
+        span: Span,
+        items: List YamlNode,
+        tag: Option String,
+        anchor: Option String,
+    },
+    NodeMap {
+        span: Span,
+        entries: List (YamlNode, YamlNode),
+        tag: Option String,
+        anchor: Option String,
+    },
+    NodeAlias {
+        span: Span,
+        name: String,
+    },
+}
+
+/// Configuration options for YAML 1.2 parsing and lowering to `std.codec.Value`.
+pub data ParseOptions {
+    ParseOptions {
+        maxDepth: Int,
+        maxAliasNodes: Int,
+        resolveMergeKeys: Bool,
+        rejectDuplicateKeys: Bool,
+        stringifyScalarKeys: Bool,
+    },
+}
+
+/// Default `ParseOptions`: `maxDepth = 128`, `maxAliasNodes = 10000`,
+/// merge keys enabled, duplicate keys rejected, scalar keys stringified.
+pub verified def defaultParseOptions(): ParseOptions = ParseOptions {
+    maxDepth: 128,
+    maxAliasNodes: 10000,
+    resolveMergeKeys: true,
+    rejectDuplicateKeys: true,
+    stringifyScalarKeys: true,
+}
+
+/// Return the source `Span` of any `YamlNode`.
+pub verified def nodeSpan(n: YamlNode): Span = match n {
+    NodeScalar { span, value: _, style: _, tag: _, anchor: _ } -> span,
+    NodeSeq { span, items: _, tag: _, anchor: _ } -> span,
+    NodeMap { span, entries: _, tag: _, anchor: _ } -> span,
+    NodeAlias { span, name: _ } -> span,
+}
+
+// ---- Cursor helpers ----
+
+def curSpan(s: TokCursor YamlTok): Span = match peekTok(s) {
+    Some(e) -> e.span,
+    None -> spanFile(0, s.eofOff, s.eofOff),
+}
+
+def emptyScalarNode(sp: Span, tag: Option String, anchor: Option String): YamlNode =
+    NodeScalar {
+        span: sp,
+        value: "",
+        style: Plain,
+        tag: tag,
+        anchor: anchor,
+    }
+
+def resolveTagHandle(handles: Map String String, handle: String, suffix: String): String =
+    if (strLen(handle) == 0) suffix
+    else match mapGet(handles, handle) {
+        Some(prefix) -> prefix + suffix,
+        None ->
+            if (handle == "!!") "tag:yaml.org,2002:" + suffix
+            else handle + suffix,
+    }
+
+def isNodeStart(tok: YamlTok): Bool = match tok {
+    TokScalar(_, _) -> true,
+    TokAlias(_) -> true,
+    TokAnchor(_) -> true,
+    TokTag(_, _) -> true,
+    TokBlockSeqStart -> true,
+    TokBlockMapStart -> true,
+    TokFlowSeqStart -> true,
+    TokFlowMapStart -> true,
+    _ -> false,
+}
+
+def parseIndentlessSeq(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    startSp: Span,
+    tag: Option String,
+    anchor: Option String,
+    depth: Int,
+    maxDepth: Int
+): Result YamlNode ParseFail = {
+    let items: Cell (List YamlNode) = cellNew(Nil);
+    let endSp: Cell Span = cellNew(startSp);
+    let loop = cellNew(true);
+    let failed: Cell Bool = cellNew(false);
+    while (cellGet(loop)) {
+        match peekTok(s) {
+            Some(e) -> match e.kind {
+                TokBlockEntry -> {
+                    let _ = bumpTok(s);
+                    let item = match peekTok(s) {
+                        Some(next) ->
+                            if (isNodeStart(next.kind)) parseNode(s, handles, depth, maxDepth)
+                            else Ok(emptyScalarNode(e.span, None, None)),
+                        None -> Ok(emptyScalarNode(e.span, None, None)),
+                    };
+                    match item {
+                        Ok(n) -> {
+                            cellSet(items, Cons(n, cellGet(items)));
+                            cellSet(endSp, nodeSpan(n))
+                        },
+                        Err(_) -> {
+                            cellSet(failed, true);
+                            cellSet(loop, false)
+                        },
+                    }
+                },
+                _ -> cellSet(loop, false),
+            },
+            None -> cellSet(loop, false),
+        }
+    };
+    if (cellGet(failed)) Err(parsec.ParseFail(0))
+    else Ok(NodeSeq {
+        span: unionSpan(startSp, cellGet(endSp)),
+        items: listRev(cellGet(items)),
+        tag: tag,
+        anchor: anchor,
+    })
+}
+
+// ---- Recursive-descent LL(1) parser over `TokCursor YamlTok` ----
+
+def parseNode(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    depth: Int,
+    maxDepth: Int
+): Result YamlNode ParseFail =
+    if (depth > maxDepth) {
+        failSpan(s, curSpan(s), "node within nesting depth limit", "maximum YAML nesting depth (" + intToStr(maxDepth) + ") exceeded")
+    } else {
+        let startSp = curSpan(s);
+        let anchor: Cell (Option String) = cellNew(None);
+        let tag: Cell (Option String) = cellNew(None);
+        let propErr: Cell Bool = cellNew(false);
+        let propLoop = cellNew(true);
+
+        while (cellGet(propLoop)) {
+            match peekTok(s) {
+                Some(e) -> match e.kind {
+                    TokAnchor(name) -> match cellGet(anchor) {
+                        Some(_) -> {
+                            cellSet(propErr, true);
+                            cellSet(propLoop, false)
+                        },
+                        None -> {
+                            let _ = bumpTok(s);
+                            cellSet(anchor, Some(name))
+                        },
+                    },
+                    TokTag(h, suf) -> match cellGet(tag) {
+                        Some(_) -> {
+                            cellSet(propErr, true);
+                            cellSet(propLoop, false)
+                        },
+                        None -> {
+                            let _ = bumpTok(s);
+                            cellSet(tag, Some(resolveTagHandle(handles, h, suf)))
+                        },
+                    },
+                    _ -> cellSet(propLoop, false),
+                },
+                None -> cellSet(propLoop, false),
+            }
+        };
+
+        if (cellGet(propErr)) {
+            failSpan(s, curSpan(s), "node content", "duplicate anchor or tag property on a single YAML node")
+        } else {
+            let hasProps = match cellGet(anchor) { Some(_) -> true, None -> match cellGet(tag) { Some(_) -> true, None -> false } };
+            match peekTok(s) {
+                Some(e) -> match e.kind {
+                    TokAlias(name) ->
+                        if (hasProps) {
+                            failSpan(s, e.span, "non-alias node", "alias '*" + name + "' cannot have anchor or tag properties")
+                        } else {
+                            let _ = bumpTok(s);
+                            Ok(NodeAlias { span: e.span, name: name })
+                        },
+                    TokScalar(v, st) -> {
+                        let _ = bumpTok(s);
+                        Ok(NodeScalar {
+                            span: unionSpan(startSp, e.span),
+                            value: v,
+                            style: st,
+                            tag: cellGet(tag),
+                            anchor: cellGet(anchor),
+                        })
+                    },
+                    TokBlockSeqStart -> {
+                        let _ = bumpTok(s);
+                        parseBlockSeq(s, handles, startSp, cellGet(tag), cellGet(anchor), depth + 1, maxDepth)
+                    },
+                    TokBlockMapStart -> {
+                        let _ = bumpTok(s);
+                        parseBlockMap(s, handles, startSp, cellGet(tag), cellGet(anchor), depth + 1, maxDepth)
+                    },
+                    TokFlowSeqStart -> {
+                        let _ = bumpTok(s);
+                        parseFlowSeq(s, handles, startSp, cellGet(tag), cellGet(anchor), depth + 1, maxDepth)
+                    },
+                    TokFlowMapStart -> {
+                        let _ = bumpTok(s);
+                        parseFlowMap(s, handles, startSp, cellGet(tag), cellGet(anchor), depth + 1, maxDepth)
+                    },
+                    TokBlockEntry ->
+                        // Indentless block sequence directly under a mapping value (e.g. `k:\n- a`)
+                        parseIndentlessSeq(s, handles, startSp, cellGet(tag), cellGet(anchor), depth + 1, maxDepth),
+                    _ ->
+                        // Empty node (e.g. `a: &x\n`, `- \n`, `key:\n`)
+                        Ok(emptyScalarNode(startSp, cellGet(tag), cellGet(anchor))),
+                },
+                None -> Ok(emptyScalarNode(startSp, cellGet(tag), cellGet(anchor))),
+            }
+        }
+    }
+
+def parseBlockSeq(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    startSp: Span,
+    tag: Option String,
+    anchor: Option String,
+    depth: Int,
+    maxDepth: Int
+): Result YamlNode ParseFail = {
+    let items: Cell (List YamlNode) = cellNew(Nil);
+    let endSp: Cell Span = cellNew(startSp);
+    let loop = cellNew(true);
+    let failed: Cell Bool = cellNew(false);
+    while (cellGet(loop)) {
+        match peekTok(s) {
+            Some(e) -> match e.kind {
+                TokBlockEnd -> {
+                    let _ = bumpTok(s);
+                    cellSet(endSp, e.span);
+                    cellSet(loop, false)
+                },
+                TokBlockEntry -> {
+                    let _ = bumpTok(s);
+                    let item = match peekTok(s) {
+                        Some(next) ->
+                            if (isNodeStart(next.kind)) {
+                                match parseNode(s, handles, depth, maxDepth) {
+                                    Ok(n) -> Ok(n),
+                                    Err(pf) -> Err(pf),
+                                }
+                            } else {
+                                Ok(emptyScalarNode(e.span, None, None))
+                            },
+                        None -> Ok(emptyScalarNode(e.span, None, None)),
+                    };
+                    match item {
+                        Ok(n) -> {
+                            cellSet(items, Cons(n, cellGet(items)));
+                            cellSet(endSp, nodeSpan(n))
+                        },
+                        Err(_) -> {
+                            cellSet(failed, true);
+                            cellSet(loop, false)
+                        },
+                    }
+                },
+                _ -> {
+                    let _ = failSpan(s, e.span, "'-' or end of block sequence", "unexpected token inside block sequence");
+                    cellSet(failed, true);
+                    cellSet(loop, false)
+                },
+            },
+            None -> {
+                let _ = failSpan(s, curSpan(s), "end of block sequence", "unexpected end of input in block sequence");
+                cellSet(failed, true);
+                cellSet(loop, false)
+            },
+        }
+    };
+    if (cellGet(failed)) Err(parsec.ParseFail(0))
+    else Ok(NodeSeq {
+        span: unionSpan(startSp, cellGet(endSp)),
+        items: listRev(cellGet(items)),
+        tag: tag,
+        anchor: anchor,
+    })
+}
+
+def parseBlockMap(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    startSp: Span,
+    tag: Option String,
+    anchor: Option String,
+    depth: Int,
+    maxDepth: Int
+): Result YamlNode ParseFail = {
+    let entries: Cell (List (YamlNode, YamlNode)) = cellNew(Nil);
+    let endSp: Cell Span = cellNew(startSp);
+    let loop = cellNew(true);
+    let failed: Cell Bool = cellNew(false);
+    while (cellGet(loop)) {
+        match peekTok(s) {
+            Some(e) -> match e.kind {
+                TokBlockEnd -> {
+                    let _ = bumpTok(s);
+                    cellSet(endSp, e.span);
+                    cellSet(loop, false)
+                },
+                TokKey -> {
+                    let _ = bumpTok(s);
+                    let keyRes = match peekTok(s) {
+                        Some(next) ->
+                            if (isNodeStart(next.kind)) parseNode(s, handles, depth, maxDepth)
+                            else Ok(emptyScalarNode(e.span, None, None)),
+                        None -> Ok(emptyScalarNode(e.span, None, None)),
+                    };
+                    match keyRes {
+                        Err(_) -> {
+                            cellSet(failed, true);
+                            cellSet(loop, false)
+                        },
+                        Ok(kNode) -> {
+                            let valRes = match peekTok(s) {
+                                Some(vt) -> match vt.kind {
+                                    TokValue -> {
+                                        let _ = bumpTok(s);
+                                        match peekTok(s) {
+                                            Some(vn) ->
+                                                if (isNodeStart(vn.kind) || match vn.kind { TokBlockEntry -> true, _ -> false }) {
+                                                    parseNode(s, handles, depth, maxDepth)
+                                                } else Ok(emptyScalarNode(vt.span, None, None)),
+                                            None -> Ok(emptyScalarNode(vt.span, None, None)),
+                                        }
+                                    },
+                                    _ -> Ok(emptyScalarNode(nodeSpan(kNode), None, None)),
+                                },
+                                None -> Ok(emptyScalarNode(nodeSpan(kNode), None, None)),
+                            };
+                            match valRes {
+                                Err(_) -> {
+                                    cellSet(failed, true);
+                                    cellSet(loop, false)
+                                },
+                                Ok(vNode) -> {
+                                    cellSet(entries, Cons((kNode, vNode), cellGet(entries)));
+                                    cellSet(endSp, nodeSpan(vNode))
+                                },
+                            }
+                        },
+                    }
+                },
+                TokValue -> {
+                    // Bare `: value` with empty key
+                    let _ = bumpTok(s);
+                    let kNode = emptyScalarNode(e.span, None, None);
+                    let valRes = match peekTok(s) {
+                        Some(vn) ->
+                            if (isNodeStart(vn.kind)) parseNode(s, handles, depth, maxDepth)
+                            else Ok(emptyScalarNode(e.span, None, None)),
+                        None -> Ok(emptyScalarNode(e.span, None, None)),
+                    };
+                    match valRes {
+                        Err(_) -> {
+                            cellSet(failed, true);
+                            cellSet(loop, false)
+                        },
+                        Ok(vNode) -> {
+                            cellSet(entries, Cons((kNode, vNode), cellGet(entries)));
+                            cellSet(endSp, nodeSpan(vNode))
+                        },
+                    }
+                },
+                _ -> {
+                    let _ = failSpan(s, e.span, "mapping key or end of block mapping", "unexpected token inside block mapping");
+                    cellSet(failed, true);
+                    cellSet(loop, false)
+                },
+            },
+            None -> {
+                let _ = failSpan(s, curSpan(s), "end of block mapping", "unexpected end of input in block mapping");
+                cellSet(failed, true);
+                cellSet(loop, false)
+            },
+        }
+    };
+    if (cellGet(failed)) Err(parsec.ParseFail(0))
+    else Ok(NodeMap {
+        span: unionSpan(startSp, cellGet(endSp)),
+        entries: listRev(cellGet(entries)),
+        tag: tag,
+        anchor: anchor,
+    })
+}
+
+def parseFlowPair(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    depth: Int,
+    maxDepth: Int
+): Result (YamlNode, YamlNode) ParseFail = {
+    let startSp = curSpan(s);
+    match peekTok(s) {
+        Some(e) -> match e.kind {
+            TokKey -> {
+                let _ = bumpTok(s);
+                let kNode = match peekTok(s) {
+                    Some(kn) ->
+                        if (isNodeStart(kn.kind)) parseNode(s, handles, depth, maxDepth)?
+                        else emptyScalarNode(e.span, None, None),
+                    None -> emptyScalarNode(e.span, None, None),
+                };
+                let vNode = match peekTok(s) {
+                    Some(vt) -> match vt.kind {
+                        TokValue -> {
+                            let _ = bumpTok(s);
+                            match peekTok(s) {
+                                Some(vn) ->
+                                    if (isNodeStart(vn.kind)) parseNode(s, handles, depth, maxDepth)?
+                                    else emptyScalarNode(vt.span, None, None),
+                                None -> emptyScalarNode(vt.span, None, None),
+                            }
+                        },
+                        _ -> emptyScalarNode(nodeSpan(kNode), None, None),
+                    },
+                    None -> emptyScalarNode(nodeSpan(kNode), None, None),
+                };
+                Ok((kNode, vNode))
+            },
+            TokValue -> {
+                let _ = bumpTok(s);
+                let kNode = emptyScalarNode(e.span, None, None);
+                let vNode = match peekTok(s) {
+                    Some(vn) ->
+                        if (isNodeStart(vn.kind)) parseNode(s, handles, depth, maxDepth)?
+                        else emptyScalarNode(e.span, None, None),
+                    None -> emptyScalarNode(e.span, None, None),
+                };
+                Ok((kNode, vNode))
+            },
+            _ -> {
+                let kNode = parseNode(s, handles, depth, maxDepth)?;
+                let vNode = match peekTok(s) {
+                    Some(vt) -> match vt.kind {
+                        TokValue -> {
+                            let _ = bumpTok(s);
+                            match peekTok(s) {
+                                Some(vn) ->
+                                    if (isNodeStart(vn.kind)) parseNode(s, handles, depth, maxDepth)?
+                                    else emptyScalarNode(vt.span, None, None),
+                                None -> emptyScalarNode(vt.span, None, None),
+                            }
+                        },
+                        _ -> emptyScalarNode(startSp, None, None),
+                    },
+                    None -> emptyScalarNode(startSp, None, None),
+                };
+                Ok((kNode, vNode))
+            },
+        },
+        None -> failSpan(s, startSp, "flow mapping entry", "unexpected end of input in flow mapping"),
+    }
+}
+
+def parseFlowSeq(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    startSp: Span,
+    tag: Option String,
+    anchor: Option String,
+    depth: Int,
+    maxDepth: Int
+): Result YamlNode ParseFail = {
+    let items: Cell (List YamlNode) = cellNew(Nil);
+    let endSp: Cell Span = cellNew(startSp);
+    let first = cellNew(true);
+    let loop = cellNew(true);
+    let failed: Cell Bool = cellNew(false);
+
+    while (cellGet(loop)) {
+        match peekTok(s) {
+            Some(e) -> match e.kind {
+                TokFlowSeqEnd -> {
+                    let _ = bumpTok(s);
+                    cellSet(endSp, e.span);
+                    cellSet(loop, false)
+                },
+                _ -> {
+                    let sepOk = if (cellGet(first)) {
+                        cellSet(first, false);
+                        true
+                    } else {
+                        match e.kind {
+                            TokFlowEntry -> {
+                                let _ = bumpTok(s);
+                                true
+                            },
+                            _ -> {
+                                let _ = failSpan(s, e.span, "',' or ']'", "expected ',' or ']' in flow sequence");
+                                false
+                            },
+                        }
+                    };
+                    if (!sepOk) {
+                        cellSet(failed, true);
+                        cellSet(loop, false)
+                    } else {
+                        // Allow trailing comma before `]`
+                        match peekTok(s) {
+                            Some(after) -> match after.kind {
+                                TokFlowSeqEnd -> {
+                                    let _ = bumpTok(s);
+                                    cellSet(endSp, after.span);
+                                    cellSet(loop, false)
+                                },
+                                TokFlowEntry -> {
+                                    let _ = failSpan(s, after.span, "flow sequence item", "unexpected empty entry ',' in flow sequence");
+                                    cellSet(failed, true);
+                                    cellSet(loop, false)
+                                },
+                                TokKey -> {
+                                    // Single-pair mapping inside flow sequence `[a: 1]`
+                                    match parseFlowPair(s, handles, depth, maxDepth) {
+                                        Ok((k, v)) -> {
+                                            let sp = unionSpan(nodeSpan(k), nodeSpan(v));
+                                            cellSet(items, Cons(NodeMap { span: sp, entries: [(k, v)], tag: None, anchor: None }, cellGet(items)));
+                                            cellSet(endSp, sp)
+                                        },
+                                        Err(_) -> {
+                                            cellSet(failed, true);
+                                            cellSet(loop, false)
+                                        },
+                                    }
+                                },
+                                _ -> match parseNode(s, handles, depth, maxDepth) {
+                                    Ok(n) -> {
+                                        cellSet(items, Cons(n, cellGet(items)));
+                                        cellSet(endSp, nodeSpan(n))
+                                    },
+                                    Err(_) -> {
+                                        cellSet(failed, true);
+                                        cellSet(loop, false)
+                                    },
+                                },
+                            },
+                            None -> {
+                                let _ = failSpan(s, curSpan(s), "']'", "unterminated flow sequence");
+                                cellSet(failed, true);
+                                cellSet(loop, false)
+                            },
+                        }
+                    }
+                },
+            },
+            None -> {
+                let _ = failSpan(s, curSpan(s), "']'", "unterminated flow sequence");
+                cellSet(failed, true);
+                cellSet(loop, false)
+            },
+        }
+    };
+
+    if (cellGet(failed)) Err(parsec.ParseFail(0))
+    else Ok(NodeSeq {
+        span: unionSpan(startSp, cellGet(endSp)),
+        items: listRev(cellGet(items)),
+        tag: tag,
+        anchor: anchor,
+    })
+}
+
+def parseFlowMap(
+    s: TokCursor YamlTok,
+    handles: Map String String,
+    startSp: Span,
+    tag: Option String,
+    anchor: Option String,
+    depth: Int,
+    maxDepth: Int
+): Result YamlNode ParseFail = {
+    let entries: Cell (List (YamlNode, YamlNode)) = cellNew(Nil);
+    let endSp: Cell Span = cellNew(startSp);
+    let first = cellNew(true);
+    let loop = cellNew(true);
+    let failed: Cell Bool = cellNew(false);
+
+    while (cellGet(loop)) {
+        match peekTok(s) {
+            Some(e) -> match e.kind {
+                TokFlowMapEnd -> {
+                    let _ = bumpTok(s);
+                    cellSet(endSp, e.span);
+                    cellSet(loop, false)
+                },
+                _ -> {
+                    let sepOk = if (cellGet(first)) {
+                        cellSet(first, false);
+                        true
+                    } else {
+                        match e.kind {
+                            TokFlowEntry -> {
+                                let _ = bumpTok(s);
+                                true
+                            },
+                            _ -> {
+                                let _ = failSpan(s, e.span, "',' or '}'", "expected ',' or '}' in flow mapping");
+                                false
+                            },
+                        }
+                    };
+                    if (!sepOk) {
+                        cellSet(failed, true);
+                        cellSet(loop, false)
+                    } else {
+                        match peekTok(s) {
+                            Some(after) -> match after.kind {
+                                TokFlowMapEnd -> {
+                                    let _ = bumpTok(s);
+                                    cellSet(endSp, after.span);
+                                    cellSet(loop, false)
+                                },
+                                _ -> match parseFlowPair(s, handles, depth, maxDepth) {
+                                    Ok((k, v)) -> {
+                                        cellSet(entries, Cons((k, v), cellGet(entries)));
+                                        cellSet(endSp, nodeSpan(v))
+                                    },
+                                    Err(_) -> {
+                                        cellSet(failed, true);
+                                        cellSet(loop, false)
+                                    },
+                                },
+                            },
+                            None -> {
+                                let _ = failSpan(s, curSpan(s), "'}'", "unterminated flow mapping");
+                                cellSet(failed, true);
+                                cellSet(loop, false)
+                            },
+                        }
+                    }
+                },
+            },
+            None -> {
+                let _ = failSpan(s, curSpan(s), "'}'", "unterminated flow mapping");
+                cellSet(failed, true);
+                cellSet(loop, false)
+            },
+        }
+    };
+
+    if (cellGet(failed)) Err(parsec.ParseFail(0))
+    else Ok(NodeMap {
+        span: unionSpan(startSp, cellGet(endSp)),
+        entries: listRev(cellGet(entries)),
+        tag: tag,
+        anchor: anchor,
+    })
+}
+
+def parseStreamDocs(s: TokCursor YamlTok, maxDepth: Int): Result (List YamlNode) ParseFail = {
+    // Consume TokStreamStart if present
+    match peekTok(s) {
+        Some(e) -> match e.kind {
+            TokStreamStart -> { let _ = bumpTok(s); () },
+            _ -> (),
+        },
+        None -> (),
+    };
+
+    let docs: Cell (List YamlNode) = cellNew(Nil);
+    let loop = cellNew(true);
+    let failed: Cell Bool = cellNew(false);
+    let firstDoc = cellNew(true);
+
+    while (cellGet(loop)) {
+        // Skip any standalone `...` between documents
+        let skippingEnd = cellNew(true);
+        while (cellGet(skippingEnd)) {
+            match peekTok(s) {
+                Some(e) -> match e.kind {
+                    TokDocEnd -> { let _ = bumpTok(s); () },
+                    _ -> cellSet(skippingEnd, false),
+                },
+                None -> cellSet(skippingEnd, false),
+            }
+        };
+
+        match peekTok(s) {
+            Some(e) -> match e.kind {
+                TokStreamEnd -> {
+                    let _ = bumpTok(s);
+                    cellSet(loop, false)
+                },
+                _ -> {
+                    let handles: Map String String = mapNew();
+                    let hasDirectives = cellNew(false);
+                    let sawVersion = cellNew(false);
+                    let dirLoop = cellNew(true);
+                    while (cellGet(dirLoop)) {
+                        match peekTok(s) {
+                            Some(d) -> match d.kind {
+                                TokVersionDirective(maj, _) ->
+                                    if (cellGet(sawVersion)) {
+                                        let _ = failSpan(s, d.span, "'---'", "duplicate %YAML directive");
+                                        cellSet(failed, true);
+                                        cellSet(dirLoop, false);
+                                        cellSet(loop, false)
+                                    } else if (maj != 1) {
+                                        let _ = failSpan(s, d.span, "%YAML 1.x", "unsupported YAML major version");
+                                        cellSet(failed, true);
+                                        cellSet(dirLoop, false);
+                                        cellSet(loop, false)
+                                    } else {
+                                        let _ = bumpTok(s);
+                                        cellSet(sawVersion, true);
+                                        cellSet(hasDirectives, true)
+                                    },
+                                TokTagDirective(h, pref) -> {
+                                    let _ = bumpTok(s);
+                                    mapInsert(handles, h, pref);
+                                    cellSet(hasDirectives, true)
+                                },
+                                _ -> cellSet(dirLoop, false),
+                            },
+                            None -> cellSet(dirLoop, false),
+                        }
+                    };
+
+                    if (!cellGet(failed)) {
+                        let explicitStart = match peekTok(s) {
+                            Some(ds) -> match ds.kind {
+                                TokDocStart -> {
+                                    let _ = bumpTok(s);
+                                    true
+                                },
+                                _ -> false,
+                            },
+                            None -> false,
+                        };
+
+                        if (cellGet(hasDirectives) && !explicitStart) {
+                            let _ = failSpan(s, curSpan(s), "'---'", "directive must be followed by document start '---'");
+                            cellSet(failed, true);
+                            cellSet(loop, false)
+                        } else if (!cellGet(firstDoc) && !explicitStart && !isNodeStart(match peekTok(s) { Some(t) -> t.kind, None -> TokStreamEnd })) {
+                            let _ = failSpan(s, curSpan(s), "'---' or end of input", "expected document boundary");
+                            cellSet(failed, true);
+                            cellSet(loop, false)
+                        } else {
+                            cellSet(firstDoc, false);
+                            let docRes = match peekTok(s) {
+                                Some(nt) -> match nt.kind {
+                                    TokDocStart -> Ok(emptyScalarNode(nt.span, None, None)),
+                                    TokDocEnd -> Ok(emptyScalarNode(nt.span, None, None)),
+                                    TokStreamEnd -> Ok(emptyScalarNode(nt.span, None, None)),
+                                    _ -> parseNode(s, handles, 0, maxDepth),
+                                },
+                                None -> Ok(emptyScalarNode(curSpan(s), None, None)),
+                            };
+                            match docRes {
+                                Ok(doc) -> {
+                                    cellSet(docs, Cons(doc, cellGet(docs)));
+                                    // Expect end of document: `...`, `---`, or EOF
+                                    match peekTok(s) {
+                                        Some(after) -> match after.kind {
+                                            TokDocEnd -> { let _ = bumpTok(s); () },
+                                            TokDocStart -> (),
+                                            TokStreamEnd -> (),
+                                            _ -> {
+                                                let _ = failSpan(s, after.span, "'...', '---', or end of input", "unexpected trailing tokens after YAML document");
+                                                cellSet(failed, true);
+                                                cellSet(loop, false)
+                                            },
+                                        },
+                                        None -> (),
+                                    }
+                                },
+                                Err(_) -> {
+                                    cellSet(failed, true);
+                                    cellSet(loop, false)
+                                },
+                            }
+                        }
+                    } else ()
+                },
+            },
+            None -> cellSet(loop, false),
+        }
+    };
+
+    if (cellGet(failed)) Err(parsec.ParseFail(0))
+    else Ok(listRev(cellGet(docs)))
+}
+
+// ---- YAML 1.2 Core Schema scalar resolution ----
+
+def posInf(): Float = {
+    let z = 0.0;
+    1.0 / z
+}
+
+def negInf(): Float = {
+    let z = 0.0;
+    -1.0 / z
+}
+
+def nanFloat(): Float = {
+    let z = 0.0;
+    0.0 / z
+}
+
+def isAsciiDigit(b: Int): Bool = b >= 48 && b <= 57
+def isAsciiOct(b: Int): Bool = b >= 48 && b <= 55
+def isAsciiHex(b: Int): Bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+def parseHexI64(s: String, start: Int, n: Int): Option Int64 =
+    if (start >= n) None
+    else {
+        let acc = cellNew(intToI64(0));
+        let i = cellNew(start);
+        let ok = cellNew(true);
+        while (cellGet(i) < n && cellGet(ok)) {
+            let b = strByteAt(s, cellGet(i));
+            if (isAsciiHex(b)) {
+                let d = if (b >= 48 && b <= 57) b - 48 else if (b >= 65 && b <= 70) b - 55 else b - 87;
+                cellSet(acc, cellGet(acc) * intToI64(16) + intToI64(d));
+                cellSet(i, cellGet(i) + 1)
+            } else cellSet(ok, false)
+        };
+        if (cellGet(ok)) Some(cellGet(acc)) else None
+    }
+
+def parseOctI64(s: String, start: Int, n: Int): Option Int64 =
+    if (start >= n) None
+    else {
+        let acc = cellNew(intToI64(0));
+        let i = cellNew(start);
+        let ok = cellNew(true);
+        while (cellGet(i) < n && cellGet(ok)) {
+            let b = strByteAt(s, cellGet(i));
+            if (isAsciiOct(b)) {
+                cellSet(acc, cellGet(acc) * intToI64(8) + intToI64(b - 48));
+                cellSet(i, cellGet(i) + 1)
+            } else cellSet(ok, false)
+        };
+        if (cellGet(ok)) Some(cellGet(acc)) else None
+    }
+
+def tryParseYamlInt(s: String): Option Int64 = {
+    let n = strLen(s);
+    if (n == 0) None
+    else if (n >= 3 && strByteAt(s, 0) == 48 && strByteAt(s, 1) == 120) {
+        parseHexI64(s, 2, n)
+    } else if (n >= 3 && strByteAt(s, 0) == 48 && strByteAt(s, 1) == 111) {
+        parseOctI64(s, 2, n)
+    } else {
+        let start = if (strByteAt(s, 0) == 43 || strByteAt(s, 0) == 45) 1 else 0;
+        if (start >= n) None
+        else {
+            let i = cellNew(start);
+            let allDigits = cellNew(true);
+            while (cellGet(i) < n && cellGet(allDigits)) {
+                if (!isAsciiDigit(strByteAt(s, cellGet(i)))) cellSet(allDigits, false) else ();
+                cellSet(i, cellGet(i) + 1)
+            };
+            if (!cellGet(allDigits)) None
+            else {
+                let norm = if (strByteAt(s, 0) == 43) ptrSliceFromStr(s, 1, n - 1) else s;
+                match parseInt64(norm) {
+                    Ok(v) -> Some(v),
+                    Err(_) -> None,
+                }
+            }
+        }
+    }
+}
+
+def tryParseYamlFloat(s: String): Option Float =
+    if (s == ".inf" || s == ".Inf" || s == ".INF" || s == "+.inf" || s == "+.Inf" || s == "+.INF") {
+        Some(posInf())
+    } else if (s == "-.inf" || s == "-.Inf" || s == "-.INF") {
+        Some(negInf())
+    } else if (s == ".nan" || s == ".NaN" || s == ".NAN") {
+        Some(nanFloat())
+    } else {
+        let n = strLen(s);
+        if (n == 0) None
+        else {
+            let i = cellNew(if (strByteAt(s, 0) == 43 || strByteAt(s, 0) == 45) 1 else 0);
+            let intDigits = cellNew(0);
+            while (cellGet(i) < n && isAsciiDigit(strByteAt(s, cellGet(i)))) {
+                cellSet(intDigits, cellGet(intDigits) + 1);
+                cellSet(i, cellGet(i) + 1)
+            };
+            let hasDot = cellNew(false);
+            let fracDigits = cellNew(0);
+            if (cellGet(i) < n && strByteAt(s, cellGet(i)) == 46) {
+                cellSet(hasDot, true);
+                cellSet(i, cellGet(i) + 1);
+                while (cellGet(i) < n && isAsciiDigit(strByteAt(s, cellGet(i)))) {
+                    cellSet(fracDigits, cellGet(fracDigits) + 1);
+                    cellSet(i, cellGet(i) + 1)
+                }
+            } else ();
+            let hasExp = cellNew(false);
+            let expDigits = cellNew(0);
+            if (cellGet(i) < n && (strByteAt(s, cellGet(i)) == 101 || strByteAt(s, cellGet(i)) == 69)) {
+                cellSet(hasExp, true);
+                cellSet(i, cellGet(i) + 1);
+                if (cellGet(i) < n && (strByteAt(s, cellGet(i)) == 43 || strByteAt(s, cellGet(i)) == 45)) {
+                    cellSet(i, cellGet(i) + 1)
+                } else ();
+                while (cellGet(i) < n && isAsciiDigit(strByteAt(s, cellGet(i)))) {
+                    cellSet(expDigits, cellGet(expDigits) + 1);
+                    cellSet(i, cellGet(i) + 1)
+                }
+            } else ();
+
+            let validMantissa = cellGet(intDigits) > 0 || cellGet(fracDigits) > 0;
+            let validExp = !cellGet(hasExp) || cellGet(expDigits) > 0;
+            if (cellGet(i) == n && validMantissa && validExp && (cellGet(hasDot) || cellGet(hasExp))) {
+                let norm = if (strByteAt(s, 0) == 43) ptrSliceFromStr(s, 1, n - 1) else s;
+                match parseFloat(norm) {
+                    Ok(f) -> Some(f),
+                    Err(_) -> None,
+                }
+            } else None
+        }
+    }
+
+def resolvePlainScalar(raw: String): Value =
+    if (raw == "" || raw == "~" || raw == "null" || raw == "Null" || raw == "NULL") VNull
+    else if (raw == "true" || raw == "True" || raw == "TRUE") VBool(true)
+    else if (raw == "false" || raw == "False" || raw == "FALSE") VBool(false)
+    else match tryParseYamlInt(raw) {
+        Some(n) -> VInt(n),
+        None -> match tryParseYamlFloat(raw) {
+            Some(f) -> VFloat(f),
+            None -> VStr(raw),
+        },
+    }
+
+// ---- Lowering `YamlNode` -> `std.codec.Value` ----
+
+data LowerCtx {
+    LowerCtx {
+        opts: ParseOptions,
+        anchors: Map String YamlNode,
+        budget: Cell Int,
+    },
+}
+
+data LowerErr {
+    LowerErr {
+        span: Span,
+        expected: String,
+        hint: String,
+    },
+}
+
+def listContainsStr(xs: List String, target: String): Bool = match xs {
+    Nil -> false,
+    Cons(h, t) -> if (h == target) true else listContainsStr(t, target),
+}
+
+def recordAnchor(ctx: LowerCtx, anchor: Option String, node: YamlNode): Void = match anchor {
+    Some(name) -> mapInsert(ctx.anchors, name, node),
+    None -> (),
+}
+
+def keyToString(opts: ParseOptions, sp: Span, kv: Value): Result String LowerErr = match kv {
+    VStr(k) -> Ok(k),
+    VNull ->
+        if (opts.stringifyScalarKeys) Ok("null")
+        else Err(LowerErr { span: sp, expected: "string mapping key", hint: "null key cannot be represented in std.codec.Value without stringifyScalarKeys" }),
+    VBool(b) ->
+        if (opts.stringifyScalarKeys) Ok(if (b) "true" else "false")
+        else Err(LowerErr { span: sp, expected: "string mapping key", hint: "boolean key cannot be represented in std.codec.Value without stringifyScalarKeys" }),
+    VInt(n) ->
+        if (opts.stringifyScalarKeys) Ok(i64ToStr(n))
+        else Err(LowerErr { span: sp, expected: "string mapping key", hint: "integer key cannot be represented in std.codec.Value without stringifyScalarKeys" }),
+    VFloat(f) ->
+        if (opts.stringifyScalarKeys) Ok(floatToStr(f))
+        else Err(LowerErr { span: sp, expected: "string mapping key", hint: "float key cannot be represented in std.codec.Value without stringifyScalarKeys" }),
+    VArr(_) ->
+        Err(LowerErr { span: sp, expected: "scalar mapping key", hint: "sequence keys cannot be lowered to std.codec.Value; use parseNode for lossless AST" }),
+    VObj(_) ->
+        Err(LowerErr { span: sp, expected: "scalar mapping key", hint: "mapping keys cannot be lowered to std.codec.Value; use parseNode for lossless AST" }),
+}
+
+def lowerNode(ctx: LowerCtx, node: YamlNode, active: List String, depth: Int): Result Value LowerErr = {
+    if (depth > ctx.opts.maxDepth) {
+        Err(LowerErr { span: nodeSpan(node), expected: "node within depth limit", hint: "maximum YAML nesting depth exceeded" })
+    } else if (cellGet(ctx.budget) <= 0) {
+        Err(LowerErr { span: nodeSpan(node), expected: "alias expansion within limit", hint: "alias expansion exceeded maxAliasNodes (" + intToStr(ctx.opts.maxAliasNodes) + ")" })
+    } else {
+        cellSet(ctx.budget, cellGet(ctx.budget) - 1);
+        match node {
+            NodeAlias { span, name } ->
+                if (listContainsStr(active, name)) {
+                    Err(LowerErr { span: span, expected: "acyclic alias", hint: "cyclic alias reference '*" + name + "' detected" })
+                } else match mapGet(ctx.anchors, name) {
+                    Some(target) -> lowerNode(ctx, target, Cons(name, active), depth + 1),
+                    None -> Err(LowerErr { span: span, expected: "defined anchor", hint: "undefined alias '*" + name + "'" }),
+                },
+            NodeScalar { span, value, style, tag, anchor } -> {
+                recordAnchor(ctx, anchor, node);
+                match tag {
+                    Some(t) ->
+                        if (t == "tag:yaml.org,2002:str" || t == "!") Ok(VStr(value))
+                        else if (t == "tag:yaml.org,2002:null") {
+                            if (value == "" || value == "~" || value == "null" || value == "Null" || value == "NULL") Ok(VNull)
+                            else Err(LowerErr { span: span, expected: "null scalar", hint: "invalid !!null value '" + value + "'" })
+                        } else if (t == "tag:yaml.org,2002:bool") {
+                            if (value == "true" || value == "True" || value == "TRUE") Ok(VBool(true))
+                            else if (value == "false" || value == "False" || value == "FALSE") Ok(VBool(false))
+                            else Err(LowerErr { span: span, expected: "boolean scalar", hint: "invalid !!bool value '" + value + "'" })
+                        } else if (t == "tag:yaml.org,2002:int") {
+                            match tryParseYamlInt(value) {
+                                Some(n) -> Ok(VInt(n)),
+                                None -> Err(LowerErr { span: span, expected: "integer scalar", hint: "invalid !!int value '" + value + "'" }),
+                            }
+                        } else if (t == "tag:yaml.org,2002:float") {
+                            match tryParseYamlFloat(value) {
+                                Some(f) -> Ok(VFloat(f)),
+                                None -> match tryParseYamlInt(value) {
+                                    Some(n) -> Ok(VFloat(i64ToFloat(n))),
+                                    None -> Err(LowerErr { span: span, expected: "float scalar", hint: "invalid !!float value '" + value + "'" }),
+                                },
+                            }
+                        } else {
+                            // Custom/unknown tag: preserve scalar content as string if quoted, else Core Schema
+                            match style {
+                                Plain -> Ok(resolvePlainScalar(value)),
+                                _ -> Ok(VStr(value)),
+                            }
+                        },
+                    None -> match style {
+                        Plain -> Ok(resolvePlainScalar(value)),
+                        _ -> Ok(VStr(value)),
+                    },
+                }
+            },
+            NodeSeq { span: _, items, tag: _, anchor } -> {
+                recordAnchor(ctx, anchor, node);
+                let out: Cell (List Value) = cellNew(Nil);
+                let cur = cellNew(items);
+                let err: Cell (Option LowerErr) = cellNew(None);
+                while (match cellGet(cur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
+                    match cellGet(cur) {
+                        Cons(it, rest) -> {
+                            match lowerNode(ctx, it, active, depth + 1) {
+                                Ok(v) -> cellSet(out, Cons(v, cellGet(out))),
+                                Err(e) -> cellSet(err, Some(e)),
+                            };
+                            cellSet(cur, rest)
+                        },
+                        Nil -> (),
+                    }
+                };
+                match cellGet(err) {
+                    Some(e) -> Err(e),
+                    None -> Ok(VArr(listRev(cellGet(out)))),
+                }
+            },
+            NodeMap { span: _, entries, tag: _, anchor } -> {
+                recordAnchor(ctx, anchor, node);
+                lowerMapEntries(ctx, entries, active, depth)
+            },
+        }
+    }
+}
+
+def isMergeKeyNode(kNode: YamlNode): Bool = match kNode {
+    NodeScalar { span: _, value, style, tag: None, anchor: _ } ->
+        value == "<<" && style == Plain,
+    _ -> false,
+}
+
+def mergeMapValues(
+    mergedOut: Cell (List (String, Value)),
+    seen: Map String Bool,
+    fields: List (String, Value)
+): Void = {
+    let cur = cellNew(fields);
+    while (match cellGet(cur) { Nil -> false, Cons(_, _) -> true }) {
+        match cellGet(cur) {
+            Cons((k, v), rest) -> {
+                if (!mapContains(seen, k)) {
+                    mapInsert(seen, k, true);
+                    cellSet(mergedOut, Cons((k, v), cellGet(mergedOut)))
+                } else ();
+                cellSet(cur, rest)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def lowerMapEntries(
+    ctx: LowerCtx,
+    entries: List (YamlNode, YamlNode),
+    active: List String,
+    depth: Int
+): Result Value LowerErr = {
+    // First pass: evaluate explicit keys & collect merge sources
+    let explicitOut: Cell (List (String, Value)) = cellNew(Nil);
+    let explicitSeen: Map String Bool = mapNew();
+    let mergeSources: Cell (List (Span, Value)) = cellNew(Nil);
+    let cur = cellNew(entries);
+    let err: Cell (Option LowerErr) = cellNew(None);
+
+    while (match cellGet(cur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
+        match cellGet(cur) {
+            Cons((kNode, vNode), rest) -> {
+                if (ctx.opts.resolveMergeKeys && isMergeKeyNode(kNode)) {
+                    match lowerNode(ctx, vNode, active, depth + 1) {
+                        Ok(mv) -> cellSet(mergeSources, Cons((nodeSpan(vNode), mv), cellGet(mergeSources))),
+                        Err(e) -> cellSet(err, Some(e)),
+                    }
+                } else {
+                    match lowerNode(ctx, kNode, active, depth + 1) {
+                        Err(e) -> cellSet(err, Some(e)),
+                        Ok(kv) -> match keyToString(ctx.opts, nodeSpan(kNode), kv) {
+                            Err(e) -> cellSet(err, Some(e)),
+                            Ok(ks) ->
+                                if (ctx.opts.rejectDuplicateKeys && mapContains(explicitSeen, ks)) {
+                                    cellSet(err, Some(LowerErr {
+                                        span: nodeSpan(kNode),
+                                        expected: "unique mapping key",
+                                        hint: "duplicate YAML mapping key '" + ks + "'",
+                                    }))
+                                } else {
+                                    match lowerNode(ctx, vNode, active, depth + 1) {
+                                        Err(e) -> cellSet(err, Some(e)),
+                                        Ok(vv) -> {
+                                            mapInsert(explicitSeen, ks, true);
+                                            cellSet(explicitOut, Cons((ks, vv), cellGet(explicitOut)))
+                                        },
+                                    }
+                                },
+                        },
+                    }
+                };
+                cellSet(cur, rest)
+            },
+            Nil -> (),
+        }
+    };
+
+    match cellGet(err) {
+        Some(e) -> Err(e),
+        None -> {
+            // Merge any `<<` sources without overwriting explicit keys
+            let merges = listRev(cellGet(mergeSources));
+            let mcur = cellNew(merges);
+            while (match cellGet(mcur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
+                match cellGet(mcur) {
+                    Cons((msp, mv), rest) -> {
+                        match mv {
+                            VObj(fields) -> mergeMapValues(explicitOut, explicitSeen, fields),
+                            VArr(arr) -> {
+                                let acur = cellNew(arr);
+                                while (match cellGet(acur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
+                                    match cellGet(acur) {
+                                        Cons(item, arest) -> {
+                                            match item {
+                                                VObj(fields) -> mergeMapValues(explicitOut, explicitSeen, fields),
+                                                _ -> cellSet(err, Some(LowerErr {
+                                                    span: msp,
+                                                    expected: "mapping in merge key sequence",
+                                                    hint: "'<<' merge key sequence elements must be mappings",
+                                                })),
+                                            };
+                                            cellSet(acur, arest)
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                            _ -> cellSet(err, Some(LowerErr {
+                                span: msp,
+                                expected: "mapping or sequence of mappings",
+                                hint: "'<<' merge key value must be a mapping or sequence of mappings",
+                            })),
+                        };
+                        cellSet(mcur, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+            match cellGet(err) {
+                Some(e) -> Err(e),
+                None -> Ok(VObj(listRev(cellGet(explicitOut)))),
+            }
+        },
+    }
+}
+
+// ---- Top-level entry points producing structured `parsec.ParseError` ----
+
+def makeParseErrorFromSpan(
+    source: String,
+    raw: String,
+    sp: Span,
+    expected: String,
+    hint: String
+): ParseError = {
+    let eof = TokEntry { kind: TokStreamEnd, span: spanFile(0, strLen(raw), strLen(raw)), hadNewline: false };
+    let cur = newTokCursorLazy(raw, 0, strLen(raw), (_) -> eof, source, 0, describeYamlTok);
+    let _ = failSpan(cur, sp, expected, hint);
+    finishErrorFor(cur)
+}
+
+/// Parse all documents in a YAML 1.2 stream into lossless `YamlNode` ASTs.
+pub def parseNodesNamedWith(opts: ParseOptions, source: String, raw: String): Result (List YamlNode) ParseError =
+    match scanYaml(raw, 0) {
+        Err(se) -> Err(makeParseErrorFromSpan(source, raw, spanFile(0, se.start, se.end), se.expected, se.hint)),
+        Ok(toks) -> {
+            let eof = TokEntry { kind: TokStreamEnd, span: spanFile(0, strLen(raw), strLen(raw)), hadNewline: false };
+            let cur = newTokCursorLazy(
+                raw,
+                vecLen(toks),
+                strLen(raw),
+                (i) -> vecGetOr(toks, i, eof),
+                source,
+                0,
+                describeYamlTok
+            );
+            match parseStreamDocs(cur, opts.maxDepth) {
+                Ok(docs) -> Ok(docs),
+                Err(_) -> Err(finishErrorFor(cur)),
+            }
+        },
+    }
+
+/// Lower a `YamlNode` to `std.codec.Value` using `opts` and YAML 1.2 Core Schema.
+pub def lowerNodeNamedWith(
+    opts: ParseOptions,
+    source: String,
+    raw: String,
+    node: YamlNode
+): Result Value ParseError = {
+    let ctx = LowerCtx {
+        opts: opts,
+        anchors: mapNew(),
+        budget: cellNew(opts.maxAliasNodes),
+    };
+    match lowerNode(ctx, node, Nil, 0) {
+        Ok(v) -> Ok(v),
+        Err(le) -> Err(makeParseErrorFromSpan(source, raw, le.span, le.expected, le.hint)),
+    }
+}
+
+/// Parse all documents in a YAML 1.2 stream into `List std.codec.Value`.
+pub def parseAllNamedWith(opts: ParseOptions, source: String, raw: String): Result (List Value) ParseError = {
+    let nodes = parseNodesNamedWith(opts, source, raw)?;
+    let out: Cell (List Value) = cellNew(Nil);
+    let cur = cellNew(nodes);
+    let err: Cell (Option ParseError) = cellNew(None);
+    while (match cellGet(cur) { Nil -> false, Cons(_, _) -> match cellGet(err) { None -> true, Some(_) -> false } }) {
+        match cellGet(cur) {
+            Cons(n, rest) -> {
+                match lowerNodeNamedWith(opts, source, raw, n) {
+                    Ok(v) -> cellSet(out, Cons(v, cellGet(out))),
+                    Err(e) -> cellSet(err, Some(e)),
+                };
+                cellSet(cur, rest)
+            },
+            Nil -> (),
+        }
+    };
+    match cellGet(err) {
+        Some(e) -> Err(e),
+        None -> Ok(listRev(cellGet(out))),
+    }
+}
+
+/// Parse a single YAML 1.2 document into `std.codec.Value`.
+/// Empty input returns `Ok(VNull)`. Multiple documents return a `ParseError`.
+pub def parseNamedWith(opts: ParseOptions, source: String, raw: String): Result Value ParseError = {
+    let nodes = parseNodesNamedWith(opts, source, raw)?;
+    match nodes {
+        Nil -> Ok(VNull),
+        Cons(doc, Nil) -> lowerNodeNamedWith(opts, source, raw, doc),
+        Cons(_, Cons(second, _)) ->
+            Err(makeParseErrorFromSpan(
+                source,
+                raw,
+                nodeSpan(second),
+                "single YAML document",
+                "found multiple YAML documents; use parseAll / parseAllNamed for multi-document streams"
+            )),
+    }
+}

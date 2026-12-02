@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+          - label: darwin-arm64
+            os: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang, Wasm32 & Z3 toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
+          sudo apt-get update
+          sudo apt-get install -y clang lld xz-utils curl ca-certificates python3-pip
+          python3 -m pip install --break-system-packages z3-solver || python3 -m pip install z3-solver
+          Z3_SCRIPTS="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts", "posix_user"))')"
+          if [ -x "$Z3_SCRIPTS/z3" ]; then echo "$Z3_SCRIPTS" >> "$GITHUB_PATH"; fi
+          if [ -x "$HOME/.local/bin/z3" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+
+      - name: Install LLVM, Wasm32 & Z3 toolchain (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew list llvm >/dev/null 2>&1 || brew install llvm
+          brew list lld >/dev/null 2>&1 || brew install lld
+          command -v xz >/dev/null 2>&1 || brew install xz
+          command -v z3 >/dev/null 2>&1 || brew install z3
+
+      - name: Set up Node.js (for JS / Wasm smoke checks)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve Geisha compiler commit
+        id: geisha-rev
+        run: |
+          SHA="$(git ls-remote https://github.com/geisha-lang/geisha.gsa.git refs/heads/main | awk '{print $1}')"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Geisha toolchain
+        id: cache-geisha
+        uses: actions/cache@v4
+        with:
+          path: ~/.geisha
+          key: geisha-yaml-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.geisha-rev.outputs.sha }}
+
+      - name: Build Geisha toolchain (on cache miss)
+        if: steps.cache-geisha.outputs.cache-hit != 'true'
+        run: |
+          if [ -d /opt/homebrew/opt/llvm/bin ]; then
+            export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+          fi
+          SRC="$(mktemp -d)"
+          git -C "$SRC" init
+          git -C "$SRC" remote add origin https://github.com/geisha-lang/geisha.gsa.git
+          git -C "$SRC" fetch --depth 1 origin "${{ steps.geisha-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          make -C "$SRC" runtime wasm-runtime stage1 stage2
+          mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
+          cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"
+          cp "$SRC/build/libgeisha_runtime.a" "$HOME/.geisha/lib/libgeisha_runtime.a"
+          cp "$SRC/build/wasm_rt.o" "$HOME/.geisha/lib/wasm_rt.o"
+          rm -rf "$SRC"
+
+      - name: Add Geisha & LLVM to PATH
+        run: |
+          echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
+          if [ -d /opt/homebrew/opt/llvm/bin ]; then
+            echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d /opt/homebrew/opt/lld/bin ]; then
+            echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Format, typecheck, verify, docs, unit tests & cross-target smoke checks
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          geisha fmt --check
+          geisha check
+          geisha verify
+          geisha doc yaml >/dev/null
+          geisha test
+          geisha test --release
+          GEISHA_GC_HEAP_WORDS=4096 geisha test
+          TMP_SMOKE="$(mktemp -d)"
+          mkdir -p "$TMP_SMOKE/src"
+          cat > "$TMP_SMOKE/geisha.toml" << EOF
+          name = "yaml_smoke"
+          version = "0.1.0"
+          [deps]
+          yaml = { path = "$PWD" }
+          [target.js]
+          exports = ["roundtrip"]
+          [target.wasm32]
+          exports = ["roundtrip"]
+          EOF
+          cat > "$TMP_SMOKE/src/main.gsa" << 'EOF'
+          use std.result.{Ok, Err}
+          use sys.io.print
+          use yaml.{parse, stringify}
+          pub extern "roundtrip" def roundtrip(raw: String): String = match parse(raw) {
+              Ok(v) -> stringify(v),
+              Err(e) -> "ERR:" + e,
+          }
+          def main(): Void = print(roundtrip("name: geisha\nok: true\n"))
+          EOF
+          (cd "$TMP_SMOKE" && geisha build --target js && test "$(node build/yaml_smoke.mjs)" = "$(printf 'name: geisha\nok: true')" && geisha build --target wasm32 && test -s build/yaml_smoke.wasm)
+          rm -rf "$TMP_SMOKE"

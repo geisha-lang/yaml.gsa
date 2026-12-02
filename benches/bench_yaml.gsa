@@ -1,0 +1,40 @@
+use std.result.{Ok, Err}
+use std.bench.{benchGroup, blackBox}
+use yaml.{parse, stringify}
+
+def sampleYaml(): String =
+    "service: tingfeng\n"
+    + "version: 2\n"
+    + "enabled: true\n"
+    + "defaults: &def\n"
+    + "  timeout_ms: 5000\n"
+    + "  retries: 3\n"
+    + "routes:\n"
+    + "  - path: /api/world\n"
+    + "    <<: *def\n"
+    + "    tags: [game, world, realtime]\n"
+    + "  - path: /api/battle\n"
+    + "    <<: *def\n"
+    + "    timeout_ms: 1500\n"
+    + "    notes: |\n"
+    + "      60fps deterministic tick loop\n"
+    + "      zero allocation hot path\n"
+
+def main(): Void = {
+    let raw = sampleYaml();
+    let parsed = match parse(raw) {
+        Ok(v) -> v,
+        Err(e) -> panic(e),
+    };
+    let _ = benchGroup("yaml", [
+        ("yaml.parse", () -> {
+            let _ = blackBox(parse(raw));
+            ()
+        }),
+        ("yaml.stringify", () -> {
+            let _ = blackBox(stringify(parsed));
+            ()
+        }),
+    ]);
+    ()
+}
