@@ -122,7 +122,7 @@ def testCoreSchema(): Void = {
 
 def testCollectionsAndBlockScalars(): Void = {
     let doc =
-        "title: Geisha YAML\n"
+        "title: Sidra YAML\n"
         + "tags:\n"
         + "- parser\n"
         + "- codec\n"
@@ -142,7 +142,7 @@ def testCollectionsAndBlockScalars(): Void = {
         + "  c\n";
     let v = expectOk(parse(doc), "collections and block scalars");
     let exp = VObj([
-        ("title", VStr("Geisha YAML")),
+        ("title", VStr("Sidra YAML")),
         ("tags", VArr([VStr("parser"), VStr("codec")])),
         ("nested", VArr([
             VObj([("a", VInt(intToI64(1))), ("b", VArr([VBool(true), VBool(false)]))]),

@@ -1,8 +1,0 @@
-name = "yaml"
-version = "0.1.0"
-src_dir = "src"
-tests = ["tests/spec.gsa"]
-benches = ["benches/bench_yaml.gsa"]
-
-[deps]
-parsec = { git = "github.com/geisha-lang/parsec.gsa", version = "0.3.1" }

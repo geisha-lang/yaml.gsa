@@ -1,4 +1,4 @@
-/// Pure-Geisha YAML 1.2 (Core Schema) parser, lossless `YamlNode` AST,
+/// Pure-Sidra YAML 1.2 (Core Schema) parser, lossless `YamlNode` AST,
 /// and canonical serializer (`yaml`), built on `parsec` and `std.codec`.
 
 use std.option.{Option, Some, None}
